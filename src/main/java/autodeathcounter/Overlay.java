@@ -6,23 +6,24 @@ import java.io.File;
 import java.io.FileReader;
 import java.io.FileWriter;
 import java.io.IOException;
+import java.io.Reader;
+import java.io.Writer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
+import java.util.Objects;
 import java.util.List;
-import java.util.Locale;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.Properties;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
-//import java.util.logging.Level;
-//import java.util.logging.Logger;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 import com.github.kwhat.jnativehook.GlobalScreen;
 import com.github.kwhat.jnativehook.NativeHookException;
 import com.github.kwhat.jnativehook.keyboard.NativeKeyEvent;
-import com.github.kwhat.jnativehook.keyboard.NativeKeyListener;
 
 import javafx.application.Application;
 import javafx.application.Platform;
@@ -36,8 +37,6 @@ import javafx.scene.control.CheckBox;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.Label;
 import javafx.scene.effect.DropShadow;
-import javafx.scene.input.KeyCode;
-import javafx.scene.input.KeyEvent;
 import javafx.scene.layout.Background;
 import javafx.scene.layout.BackgroundFill;
 import javafx.scene.layout.CornerRadii;
@@ -53,22 +52,29 @@ import javafx.stage.Stage;
 import javafx.stage.StageStyle;
 import javafx.stage.Window;
 
-public class Overlay extends Application implements NativeKeyListener {
+public class Overlay extends Application {
     // Constants
 	private static final File CONFIG_DIR = PathsUtil.resolveConfigDir();
     private static final File OVERLAY_CONF_FILE = new File(CONFIG_DIR, "overlay.conf");
     private static final File DEFAULT_ER_DIR = PathsUtil.resolveEldenRingDir();
     private static final File SAVE_FILE_DIR = new File(CONFIG_DIR, "savefile.conf");
     private static final File LAST_SLOT_DIR = new File(CONFIG_DIR, "last_used_slot.conf");
-    
+    private static final File DEATH_OFFSETS_FILE = new File(CONFIG_DIR, "death_offsets.conf");
+
+    // Manual death corrections for deaths the game doesn't record (e.g. NPC invaders).
+    // Key: "<save file path>|<slot>|<character name>" -> number of extra deaths.
+    private final Properties deathOffsets = new Properties();
+
     // DeathCount-Related
     private List<SaveProfile> profiles = new ArrayList<>();
+    private boolean shuttingDown;
     private int currentFocusedSlot = -1;
     private boolean writeLastSlot;
 
     // Timer
     private ScheduledExecutorService saveFileWatcher;
-    private FileTime lastModifiedTime;
+    private volatile FileTime lastModifiedTime;
+    private volatile long saveGeneration;
     
     // JavaFx - Overlay
     private Label focusedSlotLabel = new Label("No Slot selected");
@@ -99,26 +105,18 @@ public class Overlay extends Application implements NativeKeyListener {
 			"\nChange Opacity +/-: \t\t" + NativeKeyEvent.getKeyText(NativeKeyEvent.VC_CONTROL)+ " and " + NativeKeyEvent.getKeyText(NativeKeyEvent.VC_T) + 
 			"/" + NativeKeyEvent.getKeyText(NativeKeyEvent.VC_R) + "\n" +
 			"\nOpen or Close Slot Viewer: \t" + NativeKeyEvent.getKeyText(Hotkeys.OPEN_CONFIG_KEY) +
-			"\n\nResize +/-: \t\t\t\t" + NativeKeyEvent.getKeyText(NativeKeyEvent.VC_CONTROL) + " and +/-" +
+			"\n\nResize +/-: \t\t\t\t" + NativeKeyEvent.getKeyText(NativeKeyEvent.VC_CONTROL) + " and +/- (or Numpad +/-)" +
+			"\n\nManual death +1/-1: \t\t" + NativeKeyEvent.getKeyText(NativeKeyEvent.VC_CONTROL) + " and " +
+			NativeKeyEvent.getKeyText(Hotkeys.DEATH_PLUS_KEY) + "/" + NativeKeyEvent.getKeyText(Hotkeys.DEATH_MINUS_KEY) +
+			"\n\t\t\t\t\t\t(for deaths the game doesn't count, e.g. NPC invaders)" +
 			"\n\nClosing the Overlay: \t\t" + NativeKeyEvent.getKeyText(Hotkeys.CLOSE_OVERLAY_KEY) +
-            "\n\nMissed deaths: \t\tAutomatically detected from the YOU DIED screen" +
-            "\n\t\t\t\tand reconciled with the save counter"
+            "\n\nDeath count: \t\tRead directly from the selected save file"
 			+ "\n-------------------------------------------------------------------------"
     		);
 
     // Save-File
-    private File saveFile = null;
+    private volatile File saveFile = null;
     
-    // Automatic fallback for deaths that Elden Ring does not add to its save counter.
-    private final Map<Integer, Integer> fallbackDeaths = new ConcurrentHashMap<>();
-    private DeathDetector deathDetector;
-
-    // A detected death is reconciled against the save counter before a fallback +1 is added.
-    private volatile long pendingDeathToken = 0;
-    private volatile int pendingDeathSlot = -1;
-    private volatile int pendingRawDeaths = -1;
-    private static final int FINAL_DEATH_RECONCILE_SECONDS = 12;
-
     //Hotkeys
     private Hotkeys hotkeys;
     
@@ -134,11 +132,16 @@ public void start(Stage primaryStage) throws Exception {
         	saveFile = null;
         }
         
-        loadFallbackDeaths();
         writeLastSlot = loadLastSlot();
+        loadDeathOffsets();
 
         Parser parser = new Parser();
-        profiles = parser.extractProfiles(saveFile);
+        try {
+            profiles = parser.extractProfiles(saveFile);
+        } catch (IOException ex) {
+            System.err.println("Could not read initial save: " + ex.getMessage());
+            profiles = List.of();
+        }
 
         if (profiles.isEmpty()) {
             Platform.runLater(() -> {
@@ -152,14 +155,13 @@ public void start(Stage primaryStage) throws Exception {
         }
 
         startOverlay();
-        startDeathDetector();
 
         createSlotSelection();
-        slotStage.show();
+        applyProfiles(profiles);
         
-//        Logger logger = Logger.getLogger(GlobalScreen.class.getPackage().getName()); //Debug
-//        logger.setLevel(Level.OFF);
-//        logger.setUseParentHandlers(false);
+        Logger logger = Logger.getLogger(GlobalScreen.class.getPackage().getName()); //Debug
+        logger.setLevel(Level.OFF);
+        logger.setUseParentHandlers(false);
         
         try {
         	if(!GlobalScreen.isNativeHookRegistered()) {
@@ -171,39 +173,51 @@ public void start(Stage primaryStage) throws Exception {
         	e.printStackTrace();
         }
         
-        overlayStage.setOnCloseRequest(e  -> {
-        	cleanUpAndExit();
+        overlayStage.setOnCloseRequest(e -> {
+            e.consume();
+            requestShutdown();
         });
-        
-        if(slotStage != null) {
-        	slotStage.setOnCloseRequest(e -> {
-        		slotStage = null;
-        	});
+    }
+
+    @Override
+    public void stop() {
+        cleanUpAndExit();
+    }
+
+    /** Called on the JavaFX Application Thread, including from global hotkeys. */
+    public void requestShutdown() {
+        if (!Platform.isFxApplicationThread()) {
+            Platform.runLater(this::requestShutdown);
+            return;
+        }
+        cleanUpAndExit();
+        Platform.exit();
+    }
+
+    private void cleanUpAndExit() {
+        if (shuttingDown) return;
+        shuttingDown = true;
+
+        if (writeLastSlot && currentFocusedSlot >= 0) {
+            saveLastSlot(currentFocusedSlot);
+        }
+        if (saveFileWatcher != null) saveFileWatcher.shutdownNow();
+        try {
+            if (hotkeys != null) GlobalScreen.removeNativeKeyListener(hotkeys);
+            if (GlobalScreen.isNativeHookRegistered()) GlobalScreen.unregisterNativeHook();
+        } catch (NativeHookException ex) {
+            System.err.println("Could not unregister native hook: " + ex.getMessage());
         }
     }
 
-    
-	public void stop() {
-    	cleanUpAndExit(false);
-    }
-	
     public void shutdownExecutors() {
-        if (deathDetector != null) {
-            deathDetector.stop();
+        if (!Platform.isFxApplicationThread()) {
+            Platform.runLater(this::cleanUpAndExit);
+        } else {
+            cleanUpAndExit();
         }
-        if (saveFileWatcher != null) {
-            saveFileWatcher.shutdownNow();
-        }
-        if (writeLastSlot) {
-        	saveLastSlot(getCurrentFocusedSlot());
-        }
-        try {
-    		Thread.sleep(1000);
-    	} catch (InterruptedException ie) {
-    		ie.printStackTrace();
-    	}
     }
-    
+
     public void toggleSlotSelection() {
         if (slotStage == null) {
            slotStage = createSlotSelectionStage();
@@ -217,85 +231,43 @@ public void start(Stage primaryStage) throws Exception {
         }
     }
     
+    public void setDragEnabled(boolean enabled) {
+        if (root != null) root.setMouseTransparent(!enabled);
+    }
+
     public void moveOverlay(double dx, double dy) {
-		if(overlayStage != null) {
-			Platform.runLater(() -> {				
-				overlayStage.setX(overlayStage.getX() + dx);
-				overlayStage.setY(overlayStage.getY() + dy);
-				saveOverlayConfig();
-			});
-		}
-	}
-    
+        if (overlayStage == null) return;
+        overlayStage.setX(overlayStage.getX() + dx);
+        overlayStage.setY(overlayStage.getY() + dy);
+        saveOverlayConfig();
+    }
+
     public void changeScale(double delta) {
-	    scale = Math.max(0.5, Math.min(10.0, scale + delta));
-	    
-	    Platform.runLater(() -> {	        
-	        double newWidth = baseWidth * scale;
-	        double newHeight = baseHeight * scale;
-	        
-	        root.setPrefWidth(newWidth);
-	        root.setPrefHeight(newHeight);
-	        
-	        double bigFontSize = BASE_FONT_SIZE_BIG*scale;
-	        double smallFontSize = BASE_FONT_SIZE_SMALL*scale;
-	        
-	        deathCountLabel.setFont(Font.font("Prince Valiant", FontWeight.BOLD, bigFontSize));
-	        focusedSlotLabel.setFont(Font.font("Prince Valiant", smallFontSize));
-	        
-	        overlayStage.sizeToScene();
-	        
-	        saveOverlayConfig();
-	    });
-	}
-    
+        if (overlayStage == null) return;
+        scale = Math.max(0.5, Math.min(10.0, scale + delta));
+        root.setPrefWidth(baseWidth * scale);
+        root.setPrefHeight(baseHeight * scale);
+        deathCountLabel.setFont(Font.font("Prince Valiant", FontWeight.BOLD, BASE_FONT_SIZE_BIG * scale));
+        focusedSlotLabel.setFont(Font.font("Prince Valiant", BASE_FONT_SIZE_SMALL * scale));
+        overlayStage.sizeToScene();
+        clampToVisible(overlayStage);
+        saveOverlayConfig();
+    }
+
     public void changeOpacity(double delta) {
-		double current = overlayStage.getOpacity();
-		double newOpacity = Math.min(1.0, Math.max(0.1, current + delta));
-		Platform.runLater(() -> {
-			overlayStage.setOpacity(newOpacity);	
-			saveOverlayConfig();
-		});
-	}
-    
-    //Helpers-------------------------------------------------------------------------------------\\
-    private void cleanUpAndExit() {
-    	cleanUpAndExit(true);
+        if (overlayStage == null) return;
+        double opacity = Math.max(0.1, Math.min(1.0, overlayStage.getOpacity() + delta));
+        overlayStage.setOpacity(opacity);
+        saveOverlayConfig();
     }
-    
-    private void cleanUpAndExit(boolean exitJvm) {
-        if (deathDetector != null) {
-            deathDetector.stop();
-        }
-    	if(saveFileWatcher != null) {
-    		saveFileWatcher.shutdownNow();
-    	}
-    	
-    	try {
-    		if(GlobalScreen.isNativeHookRegistered()) {
-    			GlobalScreen.unregisterNativeHook();
-    		}
-    	} catch (Exception ex) {
-    		ex.printStackTrace();
-    	}
-    	
-    	if(exitJvm) {
-    		System.exit(0);
-    	}
+
+    // Slot selector ------------------------------------------------------------
+    private void createSlotSelection() {
+        if (slotStage != null) return;
+        slotStage = createSlotSelectionStage();
+        slotStage.show();
     }
-    
-	private void createSlotSelection() {
-		if(slotStage != null) return;
-		
-    	slotStage = createSlotSelectionStage();
-    	slotStage.show();
-        
-        slotStage.setOnCloseRequest(e -> {
-        	slotStage.close();
-        	slotStage = null;
-        });
-    }
-    
+
     private Stage createSlotSelectionStage() {
     	
     	Stage stage = new Stage();
@@ -306,21 +278,21 @@ public void start(Stage primaryStage) throws Exception {
     	slotSelector = new ComboBox<>();
     	
         for (SaveProfile p : profiles) {
-            slotSelector.getItems().add(p.slot);
+            if (p.active) slotSelector.getItems().add(p.slot);
         }
         
         slotSelector.setOnAction(e -> {
             Integer selectedSlot = slotSelector.getSelectionModel().getSelectedItem();
             if(selectedSlot != null) {
-            	updateSlotInfo(selectedSlot);
-            	setCurrentFocusedSlot(selectedSlot);
+                setCurrentFocusedSlot(selectedSlot);
+                updateSlotInfo(selectedSlot);
             }
         });
         
         Button closeBtn = new Button("Close");
         closeBtn.setStyle("-fx-background-color: #E6E6FA");
         closeBtn.setOnAction(e -> { 
-	        slotStage.hide();
+            stage.hide();
         });
 
         Button selectBtn = new Button("Select Save File");
@@ -333,8 +305,10 @@ public void start(Stage primaryStage) throws Exception {
         		}
         		setSaveFile(f);
         		saveFileDir(f);
-        		refreshProfiles();
-        	} catch (Exception ignore) {}
+        		//refreshProfiles();
+            } catch (Exception ex) {
+                System.err.println("Could not load selected save file: " + ex.getMessage());
+            }
         });
         
         Button helpBtn = new Button("Help");
@@ -358,14 +332,16 @@ public void start(Stage primaryStage) throws Exception {
         		saveSlot.setText("Saving current slot on close...");
         		stage.sizeToScene();
         	} else {
-        		writeLastSlot = false;
-        		saveSlot.setText("");
+                writeLastSlot = false;
+                try { Files.deleteIfExists(LAST_SLOT_DIR.toPath()); }
+                catch (IOException ex) { System.err.println("Could not clear saved slot: " + ex.getMessage()); }
+                saveSlot.setText("");
         		stage.sizeToScene();
         	}
         });
         
         if (writeLastSlot) {
-        	slotSelector.getSelectionModel().select(currentFocusedSlot);
+        	slotSelector.getSelectionModel().select(Integer.valueOf(currentFocusedSlot));
         	saveLastSlot.setSelected(true);
         }
         
@@ -409,271 +385,43 @@ public void start(Stage primaryStage) throws Exception {
         stage.setScene(sc);
         stage.sizeToScene();
         stage.setAlwaysOnTop(true);
+        stage.setOnCloseRequest(e -> {
+            e.consume();
+            stage.hide();
+        });
         return stage;
     }
 
-    private void startDeathDetector() {
-        if (deathDetector != null) return;
-
-        deathDetector = new DeathDetector(
-                () -> overlayStage != null ? getScreenFor(overlayStage) : Screen.getPrimary(),
-                this::handleDetectedDeath);
-        deathDetector.start();
-        System.out.println("[DEATH DETECTOR] Automatic missed-death detection started.");
-    }
-
-    /**
-     * Called once for every visually detected YOU DIED screen.
-     * The save value is only used as a baseline here; no death is added yet.
-     */
-    private void handleDetectedDeath() {
-        if (currentFocusedSlot < 0 || saveFile == null || !saveFile.exists()) {
-            return;
+    private void applyProfiles(List<SaveProfile> latest) {
+        // Must only be called on the JavaFX Application Thread.
+        profiles = List.copyOf(latest);
+        List<Integer> activeSlots = profiles.stream().filter(p -> p.active)
+                .map(p -> p.slot).toList();
+        if (isSlotUIReady() && !slotSelector.getItems().equals(activeSlots)) {
+            slotSelector.getItems().setAll(activeSlots);
         }
 
-        SaveProfile current = profiles.stream()
-                .filter(p -> p.slot == currentFocusedSlot)
-                .findFirst()
-                .orElse(null);
-
-        if (current == null || current.deaths < 0) {
-            return;
+        if (!activeSlots.contains(currentFocusedSlot)) {
+            currentFocusedSlot = activeSlots.isEmpty() ? -1 : activeSlots.get(0);
         }
-
-        // Do not open a second reconciliation while the previous death is unresolved.
-        if (pendingDeathSlot != -1) {
-            return;
-        }
-
-        long token = ++pendingDeathToken;
-        pendingDeathSlot = current.slot;
-        pendingRawDeaths = current.deaths;
-
-        System.out.println("[DEATH DETECTOR] YOU DIED detected. Slot "
-                + current.slot + ", save deaths before event: " + current.deaths);
-
-        // Show the visually detected death immediately as a temporary +1.
-        // If Elden Ring later increments its own save counter, that pending +1 is
-        // removed at the same time, so the displayed total never double-counts.
-        Platform.runLater(() -> {
-            if (currentFocusedSlot == current.slot) {
-                updateSlotInfo(current.slot);
-            }
-        });
-
-        if (saveFileWatcher == null || saveFileWatcher.isShutdown()) {
-            return;
-        }
-
-        // Check a few times. Normal deaths usually resolve as soon as the save updates.
-        saveFileWatcher.schedule(() -> reconcileDetectedDeath(token, false), 4, TimeUnit.SECONDS);
-        saveFileWatcher.schedule(() -> reconcileDetectedDeath(token, false), 8, TimeUnit.SECONDS);
-        saveFileWatcher.schedule(() -> reconcileDetectedDeath(token, true), FINAL_DEATH_RECONCILE_SECONDS, TimeUnit.SECONDS);
-    }
-
-    private void reconcileDetectedDeath(long token, boolean finalCheck) {
-        if (token != pendingDeathToken || pendingDeathSlot < 0) {
-            return;
-        }
-
-        final int slot = pendingDeathSlot;
-        final int rawDeathsBefore = pendingRawDeaths;
-
-        try {
-            Parser parser = new Parser();
-            List<SaveProfile> freshProfiles = parser.extractProfiles(saveFile);
-            SaveProfile fresh = freshProfiles.stream()
-                    .filter(p -> p.slot == slot)
-                    .findFirst()
-                    .orElse(null);
-
-            if (fresh == null || fresh.deaths < 0) {
-                return;
-            }
-
-            if (fresh.deaths > rawDeathsBefore) {
-                System.out.println("[DEATH DETECTOR] Death already counted by Elden Ring save: "
-                        + rawDeathsBefore + " -> " + fresh.deaths);
-                clearPendingDeath(token);
-                return;
-            }
-
-            if (!finalCheck) {
-                return;
-            }
-
-            // Some death types (notably the NPC-invader case we are handling) do
-            // not reliably increment Elden Ring's regular death counter and may not
-            // cause a detectable save-file write at all. Once the reconciliation
-            // window expires with the raw counter unchanged, the visual YOU DIED
-            // event becomes the fallback authority.
-            fallbackDeaths.merge(slot, 1, Integer::sum);
-            saveFallbackDeaths();
-
-            System.out.println("[DEATH DETECTOR] Save counter did not increase. Added automatic fallback +1 for slot "
-                    + slot + ". Fallback deaths now: " + fallbackDeaths.getOrDefault(slot, 0));
-
-            clearPendingDeath(token);
-
-            Platform.runLater(() -> {
-                if (currentFocusedSlot == slot) {
-                    updateSlotInfo(slot);
-                }
-            });
-        } catch (Exception ex) {
-            System.err.println("[DEATH DETECTOR] Could not reconcile detected death: " + ex.getMessage());
-            if (finalCheck) {
-                clearPendingDeath(token);
+        if (isSlotUIReady()) {
+            Integer selected = slotSelector.getSelectionModel().getSelectedItem();
+            if (currentFocusedSlot >= 0 && !Objects.equals(selected, currentFocusedSlot)) {
+                slotSelector.getSelectionModel().select(Integer.valueOf(currentFocusedSlot));
             }
         }
-    }
 
-    /**
-     * If the regular file watcher sees the normal death counter advance, resolve a
-     * pending visual death immediately instead of waiting for the delayed checks.
-     */
-    private void reconcilePendingDeathFromSave(List<SaveProfile> updatedProfiles) {
-        long token = pendingDeathToken;
-        int slot = pendingDeathSlot;
-        int rawDeathsBefore = pendingRawDeaths;
-
-        if (slot < 0 || rawDeathsBefore < 0) return;
-
-        SaveProfile updated = updatedProfiles.stream()
-                .filter(p -> p.slot == slot)
-                .findFirst()
-                .orElse(null);
-
-        if (updated != null && updated.deaths > rawDeathsBefore) {
-            System.out.println("[DEATH DETECTOR] File watcher confirmed normal save death: "
-                    + rawDeathsBefore + " -> " + updated.deaths);
-            clearPendingDeath(token);
+        if (currentFocusedSlot >= 0) {
+            updateSlotInfo(currentFocusedSlot);
+        } else {
+            focusedSlotLabel.setText("No Slot selected");
+            deathCountLabel.setText("Deaths: -");
+            nameLabel.setText("Name: 		-");
+            levelLabel.setText("Level: 		-");
+            timeLabel.setText("Playtime: 		-");
+            deathLabel.setText("Deaths: 		-");
         }
     }
-
-    private void clearPendingDeath(long token) {
-        if (token != pendingDeathToken) return;
-        pendingDeathSlot = -1;
-        pendingRawDeaths = -1;
-    }
-
-    private void cancelPendingDeath() {
-        pendingDeathToken++;
-        pendingDeathSlot = -1;
-        pendingRawDeaths = -1;
-    }
-
-    private int getDisplayedDeaths(SaveProfile profile) {
-        if (profile == null || profile.deaths < 0) return -1;
-
-        int pendingVisualDeath = (pendingDeathSlot == profile.slot) ? 1 : 0;
-        return profile.deaths
-                + fallbackDeaths.getOrDefault(profile.slot, 0)
-                + pendingVisualDeath;
-    }
-
-    private File getFallbackDeathsFile() {
-        if (saveFile == null) return null;
-
-        String normalizedPath = saveFile.getAbsolutePath().toLowerCase(Locale.ROOT);
-        String saveId = Integer.toHexString(normalizedPath.hashCode());
-        return new File(CONFIG_DIR, "fallback_deaths_" + saveId + ".conf");
-    }
-
-    private void loadFallbackDeaths() {
-        fallbackDeaths.clear();
-        File file = getFallbackDeathsFile();
-        if (file == null || !file.exists()) return;
-
-        try (BufferedReader br = new BufferedReader(new FileReader(file))) {
-            String line;
-            while ((line = br.readLine()) != null) {
-                String[] parts = line.split("=", 2);
-                if (parts.length != 2 || !parts[0].startsWith("slot")) continue;
-
-                int slot = Integer.parseInt(parts[0].substring(4).trim());
-                int deaths = Integer.parseInt(parts[1].trim());
-                if (slot >= 0 && deaths > 0) {
-                    fallbackDeaths.put(slot, deaths);
-                }
-            }
-        } catch (IOException | NumberFormatException ex) {
-            System.err.println("[DEATH DETECTOR] Could not load fallback deaths: " + ex.getMessage());
-        }
-    }
-
-    private void saveFallbackDeaths() {
-        if (!CONFIG_DIR.exists()) CONFIG_DIR.mkdirs();
-
-        File file = getFallbackDeathsFile();
-        if (file == null) return;
-
-        try (BufferedWriter bw = new BufferedWriter(new FileWriter(file))) {
-            fallbackDeaths.entrySet().stream()
-                    .filter(e -> e.getValue() > 0)
-                    .sorted(Map.Entry.comparingByKey())
-                    .forEach(entry -> {
-                        try {
-                            bw.write("slot" + entry.getKey() + "=" + entry.getValue());
-                            bw.newLine();
-                        } catch (IOException ex) {
-                            throw new RuntimeException(ex);
-                        }
-                    });
-        } catch (IOException | RuntimeException ex) {
-            System.err.println("[DEATH DETECTOR] Could not save fallback deaths: " + ex.getMessage());
-        }
-    }
-
-    private void refreshProfiles() {
-        try {
-            if (saveFile == null || !saveFile.exists()) {
-                Platform.runLater(() -> {
-                    focusedSlotLabel.setText("No Slot selected");
-                    deathCountLabel.setText("Deaths: -");
-                    nameLabel.setText("Name: \t\t-");
-                    levelLabel.setText("Level: \t\t-");
-                    timeLabel.setText("Playtime: \t\t-");
-                    deathLabel.setText("Deaths: \t\t-");
-                });
-                return;
-            }
-
-            Parser p = new Parser();
-            List<SaveProfile> ps = p.extractProfiles(saveFile);
-            this.profiles = ps;
-
-            Platform.runLater(() -> {
-                if (isSlotUIReady()) {
-                    slotSelector.getItems().setAll(ps.stream().map(s -> s.slot).toList());
-                }
-
-                SaveProfile toFocus = null;
-                if (currentFocusedSlot >= 0) {
-                    toFocus = ps.stream().filter(s -> s.slot == currentFocusedSlot).findFirst().orElse(null);
-                }
-                if (toFocus == null && !ps.isEmpty()) {
-                    toFocus = ps.get(0);
-                }
-
-                if (toFocus == null) {
-                    focusedSlotLabel.setText("No Slot selected");
-                    deathCountLabel.setText("Deaths: -");
-                    nameLabel.setText("Name: \t\t-");
-                    levelLabel.setText("Level: \t\t-");
-                    timeLabel.setText("Playtime: \t\t-");
-                    deathLabel.setText("Deaths: \t\t-");
-                    setCurrentFocusedSlot(-1);
-                } else {
-                    updateSlotInfo(toFocus.slot);
-                    setCurrentFocusedSlot(toFocus.slot);
-                }
-            });
-        } catch (Exception e) {
-            e.printStackTrace();
-        }
-    }
-
 
 	private void updateSlotInfo(int slot) {
         SaveProfile profile = profiles.stream().filter(p -> p.slot == slot).findFirst().orElse(null);
@@ -681,17 +429,21 @@ public void start(Stage primaryStage) throws Exception {
             nameLabel.setText("Name: \t\t" + profile.name);
             levelLabel.setText("Level: \t\t" + profile.level);
             timeLabel.setText("Playtime: \t\t" + profile.formatTime());
-            int displayedDeaths = getDisplayedDeaths(profile);
-            deathLabel.setText("Deaths: \t\t" + (displayedDeaths >= 0 ? displayedDeaths : "-"));
+            int displayedDeaths = displayedDeaths(profile);
+            int offset = getDeathOffset(profile);
+            String deathText = displayedDeaths < 0 ? "-"
+                    : offset > 0 ? displayedDeaths + " (" + profile.deaths + " + " + offset + " manual)"
+                    : Integer.toString(displayedDeaths);
+            deathLabel.setText("Deaths: \t\t" + deathText);
 
             updateOverlayLabels(slot, profile);
         }
     }
-    
+
     private void updateOverlayLabels(int slot, SaveProfile profile) {
         focusedSlotLabel.setText("Slot " + slot + " - " + profile.name);
 
-        int displayedDeaths = getDisplayedDeaths(profile);
+        int displayedDeaths = displayedDeaths(profile);
         if (displayedDeaths >= 0) {
             deathCountLabel.setText("Deaths: " + displayedDeaths);
         } else {
@@ -709,7 +461,8 @@ public void start(Stage primaryStage) throws Exception {
         root.setAlignment(Pos.CENTER);
         root.setPadding(new Insets(10));
 		root.setBackground(new Background(new BackgroundFill(Color.rgb(30, 30, 30, 0.8), new CornerRadii(20), Insets.EMPTY)));
-		root.setMouseTransparent(true);
+
+        root.setMouseTransparent(true);
 		root.setPickOnBounds(false);
 		
 		Scene scene = new Scene(root);
@@ -732,13 +485,7 @@ public void start(Stage primaryStage) throws Exception {
 			clampToVisible(overlayStage);
 			saveOverlayConfig();
 		});
-		scene.addEventHandler(KeyEvent.KEY_PRESSED, e -> {
-			if(e.getCode() == KeyCode.ALT) root.setMouseTransparent(false);
-		});
-		scene.addEventFilter(KeyEvent.KEY_RELEASED, e -> {
-			if(e.getCode() == KeyCode.ALT) root.setMouseTransparent(true);
-		});
-		
+
         overlayStage.initStyle(StageStyle.TRANSPARENT);
 		overlayStage.setAlwaysOnTop(true);
 		overlayStage.setScene(scene);
@@ -785,15 +532,36 @@ public void start(Stage primaryStage) throws Exception {
 		    clampToVisible(overlayStage);
         });
         
-        overlayStage.setOnCloseRequest(e -> {
-        	overlayStage.close();
-        });
     }
-    
+
+    /**
+     * Returns the screen the stage is mainly on: the screen containing the window's center,
+     * otherwise the screen with the largest overlap, otherwise the primary screen.
+     * (Screen.getScreensForRectangle() returns screens in system order, so taking its first
+     * entry would snap the window back whenever it straddles two monitors.)
+     */
     public static Screen getScreenFor(Stage stage) {
-    	Rectangle2D win = new Rectangle2D(stage.getX(), stage.getY(), stage.getWidth(), stage.getHeight());
-    	var list = Screen.getScreensForRectangle(win);
-    	return list.isEmpty() ? Screen.getPrimary() : list.get(0);
+    	double x = stage.getX();
+    	double y = stage.getY();
+    	if (!Double.isFinite(x) || !Double.isFinite(y)) return Screen.getPrimary();
+    	double w = Double.isFinite(stage.getWidth()) ? Math.max(1, stage.getWidth()) : 1;
+    	double h = Double.isFinite(stage.getHeight()) ? Math.max(1, stage.getHeight()) : 1;
+    	double cx = x + w / 2.0;
+    	double cy = y + h / 2.0;
+
+    	Screen best = null;
+    	double bestArea = 0;
+    	for (Screen s : Screen.getScreens()) {
+    		Rectangle2D b = s.getBounds();
+    		if (b.contains(cx, cy)) return s;
+    		double ix = Math.min(b.getMaxX(), x + w) - Math.max(b.getMinX(), x);
+    		double iy = Math.min(b.getMaxY(), y + h) - Math.max(b.getMinY(), y);
+    		if (ix > 0 && iy > 0 && ix * iy > bestArea) {
+    			bestArea = ix * iy;
+    			best = s;
+    		}
+    	}
+    	return best != null ? best : Screen.getPrimary();
     }
     
     public static void clampToVisible(Stage stage) {
@@ -881,6 +649,58 @@ public void start(Stage primaryStage) throws Exception {
 	    return false;
     }
     
+    // Manual death corrections ------------------------------------------------------------------------------\\
+    /** Called by the Ctrl+PageUp/PageDown hotkeys on the JavaFX thread. delta = +1 or -1. */
+    public void adjustDeathOffset(int delta) {
+        if (currentFocusedSlot < 0 || saveFile == null) return;
+        SaveProfile profile = profiles.stream().filter(p -> p.slot == currentFocusedSlot).findFirst().orElse(null);
+        if (profile == null || profile.deaths < 0) return;
+
+        // Never go below what the game itself counted.
+        int next = Math.max(0, getDeathOffset(profile) + delta);
+        String key = deathOffsetKey(profile);
+        if (next == 0) deathOffsets.remove(key);
+        else deathOffsets.setProperty(key, Integer.toString(next));
+        saveDeathOffsets();
+        updateSlotInfo(currentFocusedSlot);
+    }
+
+    private int displayedDeaths(SaveProfile profile) {
+        return profile.deaths < 0 ? -1 : profile.deaths + getDeathOffset(profile);
+    }
+
+    private int getDeathOffset(SaveProfile profile) {
+        if (saveFile == null) return 0;
+        try {
+            return Math.max(0, Integer.parseInt(deathOffsets.getProperty(deathOffsetKey(profile), "0").trim()));
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    // The character name is part of the key so a new character in the same slot starts without a correction.
+    private String deathOffsetKey(SaveProfile profile) {
+        return saveFile.getAbsolutePath() + "|" + profile.slot + "|" + profile.name;
+    }
+
+    private void loadDeathOffsets() {
+        if (!DEATH_OFFSETS_FILE.exists()) return;
+        try (Reader r = Files.newBufferedReader(DEATH_OFFSETS_FILE.toPath(), StandardCharsets.UTF_8)) {
+            deathOffsets.load(r);
+        } catch (IOException | IllegalArgumentException e) {
+            System.err.println("Could not load manual death corrections: " + e.getMessage());
+        }
+    }
+
+    private void saveDeathOffsets() {
+        if (!CONFIG_DIR.exists()) CONFIG_DIR.mkdirs();
+        try (Writer w = Files.newBufferedWriter(DEATH_OFFSETS_FILE.toPath(), StandardCharsets.UTF_8)) {
+            deathOffsets.store(w, "Manual death corrections (save file|slot|character = extra deaths)");
+        } catch (IOException e) {
+            System.err.println("Could not save manual death corrections: " + e.getMessage());
+        }
+    }
+
     private void saveLastSlot(int slot) {
     	if (!CONFIG_DIR.exists()) CONFIG_DIR.mkdirs();
 
@@ -912,10 +732,16 @@ public void start(Stage primaryStage) throws Exception {
 	            switch (key) {
 	                case "posX" -> overlayStage.setX(Double.parseDouble(value));
 	                case "posY" -> overlayStage.setY(Double.parseDouble(value));
-	                case "width" -> baseWidth = Double.parseDouble(value);
-	                case "height" -> baseHeight = Double.parseDouble(value);
-	                case "opacity" -> overlayStage.setOpacity(Double.parseDouble(value));
-	                case "scale" -> scale = Double.parseDouble(value);
+                    case "width" -> baseWidth = positiveOrDefault(Double.parseDouble(value), baseWidth);
+                    case "height" -> baseHeight = positiveOrDefault(Double.parseDouble(value), baseHeight);
+                    case "opacity" -> {
+                        double parsed = Double.parseDouble(value);
+                        if (Double.isFinite(parsed)) overlayStage.setOpacity(Math.max(0.1, Math.min(1, parsed)));
+                    }
+                    case "scale" -> {
+                        double parsed = Double.parseDouble(value);
+                        if (Double.isFinite(parsed)) scale = Math.max(0.5, Math.min(10, parsed));
+                    }
 	                default -> {}
 	            }
 	        }
@@ -925,6 +751,10 @@ public void start(Stage primaryStage) throws Exception {
 	    }
 	}
     
+    private static double positiveOrDefault(double value, double fallback) {
+        return Double.isFinite(value) && value > 0 ? value : fallback;
+    }
+
     private void saveOverlayConfig() {
 		if (!CONFIG_DIR.exists()) CONFIG_DIR.mkdirs();
 
@@ -975,41 +805,35 @@ public void start(Stage primaryStage) throws Exception {
     
     //Helpers Initialization----------------------------------------------------------------------------------\\    
     private void startFileWatcher(Parser parser) {
-        saveFileWatcher = Executors.newSingleThreadScheduledExecutor();
-        saveFileWatcher.scheduleAtFixedRate(() -> {
+        if (saveFileWatcher != null && !saveFileWatcher.isShutdown()) return;
+        saveFileWatcher = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "eldenring-save-watcher");
+            t.setDaemon(true);
+            return t;
+        });
+        saveFileWatcher.scheduleWithFixedDelay(() -> {
             try {
-                File f = this.saveFile;
-                if (f == null || !f.exists()) return;
+                final File file = saveFile;
+                final long generation = saveGeneration;
+                if (file == null || !file.isFile()) return;
 
-                FileTime currentModTime;
-                try {
-                    currentModTime = Files.getLastModifiedTime(f.toPath());
-                } catch (IOException io) {
-                    return;
-                }
-
-                if (lastModifiedTime == null || currentModTime.toMillis() > lastModifiedTime.toMillis()) {
-                    lastModifiedTime = currentModTime;
-
-                    List<SaveProfile> updatedProfiles = parser.extractProfiles(f);
-                    reconcilePendingDeathFromSave(updatedProfiles);
-
-                    if (updatedProfiles.size() != profiles.size()) {
-                        profiles = updatedProfiles;
-                    } else {
-                        for (int i = 0; i < profiles.size(); i++) {
-                            profiles.get(i).deaths = updatedProfiles.get(i).deaths;
-                            profiles.get(i).time   = updatedProfiles.get(i).time;
-                            profiles.get(i).level  = updatedProfiles.get(i).level;
-                        }
-                    }
-
-                    if (currentFocusedSlot != -1) {
-                        Platform.runLater(() -> updateSlotInfo(currentFocusedSlot));
-                    }
-                }
-            } catch (Exception e) {
-                e.printStackTrace();
+                FileTime before = Files.getLastModifiedTime(file.toPath());
+                if (before.equals(lastModifiedTime)) return;
+                List<SaveProfile> fresh = parser.extractProfiles(file);
+                // Discard a snapshot if the game wrote again during parsing.
+                FileTime after = Files.getLastModifiedTime(file.toPath());
+                if (!before.equals(after) || generation != saveGeneration
+                        || !file.equals(saveFile)) return;
+                Platform.runLater(() -> {
+                    if (shuttingDown || generation != saveGeneration || !file.equals(saveFile)) return;
+                    lastModifiedTime = after;
+                    applyProfiles(fresh);
+                });
+            } catch (IOException ex) {
+                // A temporary write lock/incomplete save is expected occasionally.
+                System.err.println("Save watcher: " + ex.getMessage());
+            } catch (Exception ex) {
+                System.err.println("Save watcher unexpected error: " + ex.getMessage());
             }
         }, 0, 2, TimeUnit.SECONDS);
     }
@@ -1019,7 +843,7 @@ public void start(Stage primaryStage) throws Exception {
         fC.setTitle("Choose Elden Ring Save-File");
         if(DEFAULT_ER_DIR != null && DEFAULT_ER_DIR.exists() && DEFAULT_ER_DIR.isDirectory()) fC.setInitialDirectory(DEFAULT_ER_DIR);
         fC.getExtensionFilters().add(
-                new FileChooser.ExtensionFilter("Elden Ring Save Files (*.sl2;*.co2;*.mod)", "*.sl2", "*.co2", ".mod"));
+                new FileChooser.ExtensionFilter("Elden Ring Save Files (*.sl2;*.co2;*.mod)", "*.sl2", "*.co2", "*.mod"));
         fC.getExtensionFilters().add(
         		new FileChooser.ExtensionFilter("All Files", "*.*"));
         return (ownerWindow != null) ? fC.showOpenDialog(ownerWindow) : fC.showOpenDialog(null);
@@ -1031,11 +855,11 @@ public void start(Stage primaryStage) throws Exception {
     
     //Getters and Setters------------------------------------------------------------------------------------\\
     public List<SaveProfile> getProfiles() {
-        return profiles;
+        return List.copyOf(profiles);
     }
 
     public void setProfiles(List<SaveProfile> profiles) {
-        this.profiles = profiles;
+        applyProfiles(profiles);
     }
 
     public int getCurrentFocusedSlot() {
@@ -1050,13 +874,14 @@ public void start(Stage primaryStage) throws Exception {
         return saveFile;
     }
 
-    public void setSaveFile(File saveFile) {
-        this.saveFile = saveFile;
-        this.lastModifiedTime = null;
-        cancelPendingDeath();
-        loadFallbackDeaths();
-
-        if (saveFile != null && saveFile.exists()
+    public void setSaveFile(File newFile) {
+        if (Objects.equals(this.saveFile, newFile)) return;
+        saveGeneration++;
+        this.saveFile = newFile;
+        lastModifiedTime = null;
+        currentFocusedSlot = -1;
+        applyProfiles(List.of());
+        if (newFile != null && newFile.isFile()
                 && (saveFileWatcher == null || saveFileWatcher.isShutdown())) {
             startFileWatcher(new Parser());
         }

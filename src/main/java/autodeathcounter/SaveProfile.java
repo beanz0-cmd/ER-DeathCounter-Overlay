@@ -43,15 +43,13 @@ public class SaveProfile {
 		this.active = active;
 	}
 	
-	public String toString() {
-    	String deathStr = (deaths >= 0) ? String.valueOf(deaths) : "---";
-        return String.format(
-            "Slot %d [%s]:\n------------------------------------------------------------------------------------\n "
-            + "|Level %d|\t|%.2fh gespielt|\t|%s Tode|\t\t|%s",
-            slot, name, level, time, deathStr, active ? "AKTIV|\n" : "inaktiv|\n"
-        );
+    @Override
+    public String toString() {
+        String deathStr = deaths >= 0 ? Integer.toString(deaths) : "---";
+        return String.format("Slot %d [%s]: Level %d | %s gespielt | %s Tode | %s",
+                slot, name, level, formatTime(), deathStr, active ? "AKTIV" : "inaktiv");
     }
-	
+
 	public byte[] getData() {
 		return data;
 	}

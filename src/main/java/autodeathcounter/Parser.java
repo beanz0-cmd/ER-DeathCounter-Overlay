@@ -5,12 +5,15 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 
 public class Parser {
     private static final int SLOT_START_INDEX = 0x310;
     private static final int SLOT_LENGTH = 0x280000;
+    // Every slot is followed by a 16-byte MD5 checksum, so slots are 0x280010 bytes apart.
+    // (0x310 + 10 * 0x280010 = 0x19003B0, the start of the header section.)
+    private static final int SLOT_CHECKSUM_LENGTH = 0x10;
+    private static final int SLOT_STRIDE = SLOT_LENGTH + SLOT_CHECKSUM_LENGTH;
     private static final int NUM_SLOTS = 10;
 
     private static final int SAVE_HEADER_LENGTH = 0x24C;
@@ -27,6 +30,14 @@ public class Parser {
         }
 
         byte[] fileData = Files.readAllBytes(saveFile.toPath());
+
+        int expectedMinBytes = Math.max(
+                SLOT_START_INDEX + (NUM_SLOTS - 1) * SLOT_STRIDE + SLOT_LENGTH,
+                SAVE_HEADER_START_INDEX + NUM_SLOTS * SAVE_HEADER_LENGTH);
+        if (fileData.length < expectedMinBytes) {
+            throw new IOException("Save file is incomplete: " + fileData.length
+                    + " bytes; expected at least " + expectedMinBytes);
+        }
         List<SaveProfile> profiles = new ArrayList<>(NUM_SLOTS);
 
         for (int i = 0; i < NUM_SLOTS; i++) {
@@ -40,14 +51,12 @@ public class Parser {
 
     // Helpers -------------------------------------------------------------------------------------------------------\\
     private SaveProfile readSlot(byte[] fileData, int slotIndex) {
-        int slotOffset = SLOT_START_INDEX + (slotIndex * SLOT_LENGTH);
+        int slotOffset = SLOT_START_INDEX + (slotIndex * SLOT_STRIDE);
         int headerOffset = SAVE_HEADER_START_INDEX + (slotIndex * SAVE_HEADER_LENGTH);
 
         if (slotOffset < 0 || headerOffset < 0) return null;
         if (slotOffset + SLOT_LENGTH > fileData.length) return null;
         if (headerOffset + SAVE_HEADER_LENGTH > fileData.length) return null;
-
-        byte[] slotData = Arrays.copyOfRange(fileData, slotOffset, slotOffset + SLOT_LENGTH);
 
         boolean isActive = (CHAR_ACTIVE_STATUS_START_INDEX + slotIndex) < fileData.length
                 && fileData[CHAR_ACTIVE_STATUS_START_INDEX + slotIndex] == 1;
@@ -70,7 +79,7 @@ public class Parser {
         // Death Count
         int deathCount = findDeathCountCandidate(fileData, slotOffset, SLOT_LENGTH);
 
-        return new SaveProfile(slotIndex, name, level, time, deathCount, true, slotData);
+        return new SaveProfile(slotIndex, name, level, time, deathCount, true, null);
     }
 
     private int findDeathCountCandidate(byte[] data, int offset, int length) {
@@ -78,14 +87,16 @@ public class Parser {
 
         int end = offset + length - 12;
         for (int pos = offset; pos <= end; pos++) {
-            int possibleDeathCount = le32(data, pos);
-            int marker1 = le32(data, pos + 4);
-            int marker2 = le32(data, pos + 8);
-
-            if (marker1 == 0xFFFFFFFF
-                    && marker2 == 0x00000800
-                    && possibleDeathCount >= 0) {
-                return possibleDeathCount;
+            if ((data[pos + 4] & 0xFF) == 0xFF
+                    && (data[pos + 5] & 0xFF) == 0xFF
+                    && (data[pos + 6] & 0xFF) == 0xFF
+                    && (data[pos + 7] & 0xFF) == 0xFF
+                    && (data[pos + 8] & 0xFF) == 0x00
+                    && (data[pos + 9] & 0xFF) == 0x08
+                    && (data[pos + 10] & 0xFF) == 0x00
+                    && (data[pos + 11] & 0xFF) == 0x00) {
+                int candidate = le32(data, pos);
+                if (candidate >= 0) return candidate;
             }
         }
         return -1;
